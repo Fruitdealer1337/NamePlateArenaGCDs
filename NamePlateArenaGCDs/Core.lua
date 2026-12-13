@@ -37,19 +37,25 @@ local defaultConfig = {
 
 local arenaUnits = { "arena1", "arena2", "arena3", "arena4", "arena5" }
 local trackedUnits = { "arena1", "arena2", "arena3", "arena4", "arena5", "test" }
+local arenaUnit = {}
+for _, unit in ipairs(arenaUnits) do arenaUnit[unit] = true end
 local unitClasses = {}
+local unitGUIDs = {}
 local gcdState = {}
 local displayFrames = {}
 local nameplateByArenaUnit = {}
 local nameplateAnchorByArenaUnit = {}
 local plateLastSeen = {}
 local nameToArenaUnit = {}
-local gcdSerial = 0
+local matchedPlates = {}
 local pendingClears = {}
 local observedCasts = {}
+local scanElapsed, updateElapsed = 0, 0
+local needsScan, watchingInterrupts = false, false
 
 local scannerFrame = CreateFrame("Frame", "NamePlateArenaGCDsScanner", UIParent)
 local eventFrame = CreateFrame("Frame", "NamePlateArenaGCDsEvents", UIParent)
+scannerFrame:Hide()
 
 local function Print(msg)
     DEFAULT_CHAT_FRAME:AddMessage(ADDON_PREFIX .. tostring(msg))
@@ -72,20 +78,10 @@ local function InitConfig()
     NamePlateArenaGCDsDB = CopyDefaults(defaultConfig, NamePlateArenaGCDsDB or {})
 end
 
-local function ClearUnitClasses()
-    for _, unit in ipairs(arenaUnits) do
-        unitClasses[unit] = nil
-    end
-end
-
-local function GetUnitClassName(unitId)
-    if unitClasses[unitId] then
-        return unitClasses[unitId]
-    end
-
-    local localizedClass = UnitClass(unitId)
-    unitClasses[unitId] = localizedClass or ""
-    return unitClasses[unitId]
+local function ForgetPlate(unitId)
+    nameplateByArenaUnit[unitId] = nil
+    nameplateAnchorByArenaUnit[unitId] = nil
+    plateLastSeen[unitId] = nil
 end
 
 local function DetermineGCD(unitClass, spellName, unitId)
@@ -168,6 +164,7 @@ local function CreateDisplayFrame(unitId, index)
     customSweep:SetTexture("Interface\\AddOns\\NamePlateArenaGCDs\\media\\Auras\\swipe")
     customSweep:SetTexCoord(1, 0.875, 0.875, 1)
     customSweep:SetAlpha(cfg.cooldownSwipeAlpha)
+    if cfg.hideSweepAnimation then customSweep:Hide() end
     f.customSweep = customSweep
 
     local text = f:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
@@ -180,73 +177,84 @@ local function CreateDisplayFrame(unitId, index)
     return f
 end
 
-local function ApplyDisplayConfig()
+local function ApplyDisplayConfig(key)
+    -- Offsets, direction and text are read directly on the next display tick.
+    if key == "offsetX" or key == "offsetY" or key == "enableCooldownReverse"
+        or key == "showCountdownText" then return end
     local cfg = NamePlateArenaGCDsDB
-    for unitId, f in pairs(displayFrames) do
-        f:SetSize(cfg.iconSize, cfg.iconSize)
-        f:SetFrameStrata("HIGH")
-        ApplyIconZoom(f)
-
-        if f.customSweep then
-            f.customSweep:SetAlpha(cfg.cooldownSwipeAlpha)
-            if cfg.hideSweepAnimation then
-                f.customSweep:Hide()
-            else
-                f.customSweep:Show()
-            end
+    for _, f in pairs(displayFrames) do
+        if not key or key == "iconSize" then f:SetSize(cfg.iconSize, cfg.iconSize) end
+        if not key or key == "iconZoom" then ApplyIconZoom(f) end
+        if not key or key == "fontSize" then
+            f.text:SetFont("Fonts\\FRIZQT__.TTF", cfg.fontSize)
         end
-
-        f.text:SetFont("Fonts\\FRIZQT__.TTF", cfg.fontSize)
-
-        f.anchorPlate = nil
-        f.anchorAnchor = nil
-        f.anchorX = nil
-        f.anchorY = nil
+        if not key or key == "cooldownSwipeAlpha" then
+            f.customSweep:SetAlpha(cfg.cooldownSwipeAlpha)
+        end
+        if not key or key == "hideSweepAnimation" then
+            if cfg.hideSweepAnimation then f.customSweep:Hide() else f.customSweep:Show() end
+        end
     end
 end
 
-
-local function NextSerial()
-    gcdSerial = gcdSerial + 1
-    return gcdSerial
+-- Interrupts only affect casts that have started and are awaiting confirmation.
+local function UpdateInterruptListener()
+    local needed = false
+    for _, state in pairs(gcdState) do
+        if state.tentative then
+            needed = true
+            break
+        end
+    end
+    if needed == watchingInterrupts then return end
+    watchingInterrupts = needed
+    if needed then
+        eventFrame:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
+    else
+        eventFrame:UnregisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
+    end
 end
 
-local function ClearGCD(unitId, serial)
-    local state = gcdState[unitId]
-    if serial and state and state.serial ~= serial then return end
+local function HideDisplay(f)
+    if f:IsShown() then f:Hide() end
+    if f.anchorPlate then
+        f:ClearAllPoints()
+        f.anchorPlate, f.anchorAnchor = nil, nil
+    end
+end
 
+local function ClearGCD(unitId)
+    local state = gcdState[unitId]
+    if not state then return end
     gcdState[unitId] = nil
     pendingClears[unitId] = nil
-
-    local f = displayFrames[unitId]
-    if f then
-        f:Hide()
-        f.anchorPlate = nil
-        f.anchorAnchor = nil
+    HideDisplay(displayFrames[unitId])
+    ForgetPlate(unitId)
+    if state.tentative then UpdateInterruptListener() end
+    if not next(gcdState) then
+        scannerFrame:Hide()
+        wipe(nameToArenaUnit)
+        wipe(matchedPlates)
     end
 end
 
-local function ResolveSpellInfo(unitId, spellName, spellId, allowFallback, fallbackIcon)
-    if not spellName or not UnitExists(unitId) then return nil end
+local function ResetTracking()
+    for _, unitId in ipairs(trackedUnits) do ClearGCD(unitId) end
+    wipe(unitClasses)
+    wipe(unitGUIDs)
+    wipe(observedCasts)
+end
 
-    local unitClass = GetUnitClassName(unitId)
+local function ResolveCastIcon(unitClass, spellName, spellId, fallbackIcon)
     local classSpells = spellTable[unitClass]
     local spellData = classSpells and classSpells[spellName]
-
-    if spellData then
-        return unitClass, spellData.icon, spellData
-    end
-
-    if not allowFallback then return nil end
+    if spellData then return spellData.icon end
 
     local name, _, icon = GetSpellInfo(spellId or spellName)
-    if not name and spellName then
+    if not name and spellId then
         name, _, icon = GetSpellInfo(spellName)
     end
-
-    icon = icon or fallbackIcon
-    if not icon then return nil end
-    return unitClass, icon, nil
+    return icon or fallbackIcon
 end
 
 local function GetLiveCastInfo(unitId, source)
@@ -260,413 +268,305 @@ local function GetLiveCastInfo(unitId, source)
 end
 
 local function MarkObservedCast(unitId, spellName)
-    if not spellName then return end
-    observedCasts[unitId] = observedCasts[unitId] or {}
-    observedCasts[unitId][spellName] = GetTime()
+    local now = GetTime()
+    local casts = observedCasts[unitId]
+    if not casts then
+        casts = {}
+        observedCasts[unitId] = casts
+    end
+    for name, expiration in pairs(casts) do
+        if expiration <= now then casts[name] = nil end
+    end
+    casts[spellName] = now + 10
 end
 
-local function WasRecentlyObservedCast(unitId, spellName)
-    local unitCasts = observedCasts[unitId]
-    local t = unitCasts and spellName and unitCasts[spellName]
-    return t and (GetTime() - t) < 10
-end
-
-local function ConfirmGCD(unitId, serial)
-    local state = gcdState[unitId]
-    if not state then return end
-    if serial and state.serial ~= serial then return end
-
+local function ConfirmGCD(unitId, state)
     state.tentative = false
-    state.interrupted = true
     pendingClears[unitId] = nil
-end
-
-local function RequestPendingClear(unitId)
-    local state = gcdState[unitId]
-    if not state or not state.tentative then return end
-    pendingClears[unitId] = { serial = state.serial }
+    UpdateInterruptListener()
 end
 
 local function ProcessPendingClears()
     for unitId, request in pairs(pendingClears) do
-        local state = gcdState[unitId]
-        if not state or state.serial ~= request.serial then
-            pendingClears[unitId] = nil
-        elseif state.tentative and not state.interrupted then
-            ClearGCD(unitId, request.serial)
+        -- A newer cast replaces the state object, even for the same spell.
+        if request == gcdState[unitId] and request.tentative then
+            ClearGCD(unitId)
         else
             pendingClears[unitId] = nil
         end
     end
 end
 
-local function StartGCD(unitId, spellName, icon, duration, tentative, source)
+local function StartGCD(unitId, spellName, icon, duration, tentative, testName)
     local now = GetTime()
-    local name = UnitName(unitId)
-
+    local previous = gcdState[unitId]
     pendingClears[unitId] = nil
     gcdState[unitId] = {
-        name = name,
-        guid = UnitGUID(unitId),
+        name = testName,
+        guid = unitGUIDs[unitId],
         spellName = spellName,
-        icon = icon,
-        start = now,
         duration = duration,
         expiration = now + duration,
-        serial = NextSerial(),
-        tentative = tentative and true or false,
-        source = source or "SUCCEEDED",
-        interrupted = false,
+        tentative = tentative,
     }
 
     local f = displayFrames[unitId]
-    if f then
-        f.icon:SetTexture(icon)
-        ApplyIconZoom(f)
-        if f.customSweep then
-            f.customSweep:SetTexture("Interface\\AddOns\\NamePlateArenaGCDs\\media\\Auras\\swipe")
-            f.customSweep:SetTexCoord(1, 0.875, 0.875, 1)
-            f.lastSweepFrame = nil
-        end
+    f.icon:SetTexture(icon)
+    ApplyIconZoom(f)
+    f.customSweep:SetTexture("Interface\\AddOns\\NamePlateArenaGCDs\\media\\Auras\\swipe")
+    f.customSweep:SetTexCoord(1, 0.875, 0.875, 1)
+    f.lastSweepFrame = nil
+
+    if tentative or (previous and previous.tentative) then UpdateInterruptListener() end
+    if not previous or testName then
+        -- Batch simultaneous starts into one fresh scan on the next frame.
+        needsScan = true
+        if not scannerFrame:IsShown() then scannerFrame:Show() end
     end
 end
 
-local function StartNamedGCD(unitId, displayName, spellName, icon, duration)
-    local now = GetTime()
-
-    pendingClears[unitId] = nil
-    gcdState[unitId] = {
-        name = displayName,
-        guid = nil,
-        spellName = spellName,
-        icon = icon,
-        start = now,
-        duration = duration,
-        expiration = now + duration,
-        serial = NextSerial(),
-        tentative = false,
-        source = "TEST",
-        interrupted = false,
-    }
-
-    local f = displayFrames[unitId]
-    if f then
-        f.icon:SetTexture(icon)
-        ApplyIconZoom(f)
-        if f.customSweep then
-            f.customSweep:SetTexture("Interface\\AddOns\\NamePlateArenaGCDs\\media\\Auras\\swipe")
-            f.customSweep:SetTexCoord(1, 0.875, 0.875, 1)
-            f.lastSweepFrame = nil
+-- Read every relevant proc on an aura change. Stopping at the first positive
+-- match can leave another spell's expired instant-cast flag set.
+local function UpdateProcs(unitClass, unitId)
+    local instant = instantCastBuffsTable[unitClass]
+    local elementalMastery
+    if instant then
+        for buffName, data in pairs(instant) do
+            local aura, _, _, stacks, _, duration = UnitAura(unitId, buffName)
+            local active = aura ~= nil
+            if buffName == "Maelstrom Weapon" then
+                active = active and stacks == 5
+            elseif buffName == "Elemental Mastery" then
+                elementalMastery = active
+                active = active and duration == 30
+            end
+            data[unitId] = active
         end
     end
-end
 
-local function DetectInstantProcs(unitClass, unitId)
-    local classBuffs = instantCastBuffsTable[unitClass]
-    if not classBuffs then return end
-
-    for buffName, arenaUnitsForBuff in pairs(classBuffs) do
-        local auraName, _, _, stackCount, _, buffDuration = UnitAura(unitId, buffName)
-
-        if unitClass == "Shaman" then
-            if auraName == "Maelstrom Weapon" then
-                arenaUnitsForBuff[unitId] = (stackCount == 5) and true or false
-                break
-            elseif auraName == "Elemental Mastery" then
-                arenaUnitsForBuff[unitId] = (buffDuration == 30) and true or false
-                break
+    local heroism = UnitAura(unitId, "Heroism") or UnitAura(unitId, "Bloodlust")
+    hasteBuffsTable.Heroism[unitId] = heroism ~= nil
+    local haste = hasteBuffsTable[unitClass]
+    if haste then
+        for buffName, data in pairs(haste) do
+            if buffName == "Elemental Mastery" and elementalMastery ~= nil then
+                data[unitId] = elementalMastery
+            else
+                data[unitId] = UnitAura(unitId, buffName) ~= nil
             end
         end
-
-        arenaUnitsForBuff[unitId] = auraName and true or false
-        if arenaUnitsForBuff[unitId] then break end
     end
 end
 
-local function DetectHasteProcs(unitClass, unitId)
-    if not hasteBuffsTable["Heroism"] then return end
-
-    local hasHeroBuff = UnitAura(unitId, "Heroism") or UnitAura(unitId, "Bloodlust")
-    hasteBuffsTable["Heroism"][unitId] = hasHeroBuff and true or false
-    if hasHeroBuff then return end
-
-    local classBuffs = hasteBuffsTable[unitClass]
-    if not classBuffs then return end
-
-    for buffName, arenaUnitsForBuff in pairs(classBuffs) do
-        local auraName = UnitAura(unitId, buffName)
-        arenaUnitsForBuff[unitId] = auraName and true or false
-        if arenaUnitsForBuff[unitId] then break end
+local function RefreshUnit(unitId, auraChanged)
+    if not UnitExists(unitId) then return end
+    local guid = UnitGUID(unitId)
+    if guid and unitGUIDs[unitId] and guid ~= unitGUIDs[unitId] then
+        ClearGCD(unitId)
+        observedCasts[unitId] = nil
+        unitClasses[unitId] = nil
     end
+    if guid then unitGUIDs[unitId] = guid end
+    local class = unitClasses[unitId]
+    if not class then
+        class = UnitClass(unitId)
+        if class and class ~= "" then unitClasses[unitId] = class end
+        auraChanged = true
+    end
+    if auraChanged and class and class ~= "" then UpdateProcs(class, unitId) end
+    return class or ""
 end
 
-local function OnUnitAura(unitId)
-    if not UnitExists(unitId) then return end
-    local unitClass = GetUnitClassName(unitId)
-    if unitClass == "" then return end
-    DetectInstantProcs(unitClass, unitId)
-    DetectHasteProcs(unitClass, unitId)
-end
-
-
-local function OnSpellCastStart(unitId, spellName, spellRank, lineId, spellId, source)
-    if not UnitExists(unitId) then return end
-
+local function OnSpellCastStart(unitId, spellName, spellId, source)
+    local unitClass = RefreshUnit(unitId)
+    if not unitClass then return end
     local liveName, liveIcon = GetLiveCastInfo(unitId, source)
     spellName = spellName or liveName
     if not spellName then return end
 
-    local unitClass, icon = ResolveSpellInfo(unitId, spellName, spellId, true, liveIcon)
+    local icon = ResolveCastIcon(unitClass, spellName, spellId, liveIcon)
     if not icon and liveName and liveName ~= spellName then
-        unitClass, icon = ResolveSpellInfo(unitId, liveName, spellId, true, liveIcon)
-        spellName = icon and liveName or spellName
+        icon = ResolveCastIcon(unitClass, liveName, spellId, liveIcon)
+        spellName = liveName
     end
     if not icon then return end
 
     MarkObservedCast(unitId, spellName)
-    StartGCD(unitId, spellName, icon, DetermineGCD(unitClass, spellName, unitId), true, source)
+    StartGCD(unitId, spellName, icon, DetermineGCD(unitClass, spellName, unitId), true)
 end
 
-local function OnSpellCastFailed(unitId, spellName)
+local function OnSpellCastEnd(unitId, spellName, failed)
     local state = gcdState[unitId]
-    if state and state.tentative and (not spellName or state.spellName == spellName) and not state.interrupted then
-        ClearGCD(unitId, state.serial)
-    end
-end
-
-local function OnSpellCastStop(unitId, spellName)
-    local state = gcdState[unitId]
-    if state and state.tentative and (not spellName or state.spellName == spellName) then
-        RequestPendingClear(unitId)
+    if not state or not state.tentative then return end
+    if spellName and state.spellName ~= spellName then return end
+    if failed then
+        ClearGCD(unitId)
+    else
+        -- STOP can precede SUCCEEDED or SPELL_INTERRUPT in the same frame.
+        pendingClears[unitId] = state
     end
 end
 
 local function OnSpellInterrupted(destGUID)
     if not destGUID then return end
-
-    for _, unitId in ipairs(arenaUnits) do
-        if UnitExists(unitId) and UnitGUID(unitId) == destGUID then
-            local state = gcdState[unitId]
-            if state and state.tentative then
-                ConfirmGCD(unitId, state.serial)
-            end
+    for unitId, state in pairs(gcdState) do
+        if state.tentative and (state.guid or UnitGUID(unitId)) == destGUID then
+            ConfirmGCD(unitId, state)
             return
         end
     end
 end
 
-local function OnSpellCastSucceeded(unitId, spellName, spellRank, lineId, spellId)
-    if not spellName or not UnitExists(unitId) then return end
-
+local function OnSpellCastSucceeded(unitId, spellName)
+    if not spellName then return end
+    local unitClass = RefreshUnit(unitId)
+    if not unitClass then return end
     local state = gcdState[unitId]
     if state and state.tentative and state.spellName == spellName then
-        ConfirmGCD(unitId, state.serial)
+        ConfirmGCD(unitId, state)
         return
     end
 
-    if WasRecentlyObservedCast(unitId, spellName) then
-        return
-    end
+    local casts = observedCasts[unitId]
+    if casts and casts[spellName] and GetTime() < casts[spellName] then return end
 
-    local unitClass = GetUnitClassName(unitId)
     local classSpells = spellTable[unitClass]
-    if not classSpells then return end
-
-    local spellData = classSpells[spellName]
+    local spellData = classSpells and classSpells[spellName]
     if not spellData then return end
-
-    local isInstantCast = false
-    local classInstantBuffs = instantCastBuffsTable[unitClass]
-    if classInstantBuffs then
-        for buffName, data in pairs(classInstantBuffs) do
-            if data.spells and data.spells[spellName] and data[unitId] then
-                isInstantCast = true
+    if (spellData.castTime or 0) > 0 then
+        local instant = instantCastBuffsTable[unitClass]
+        if not instant then return end
+        local active = false
+        for _, data in pairs(instant) do
+            if data[unitId] and data.spells[spellName] then
+                active = true
                 break
             end
         end
+        if not active then return end
     end
-
-    local castTime = spellData.castTime or 0
-    if isInstantCast then castTime = 0 end
-    if castTime > 0 then return end
-
-    StartGCD(unitId, spellName, spellData.icon, DetermineGCD(unitClass, spellName, unitId), false, "SUCCEEDED")
+    StartGCD(unitId, spellName, spellData.icon, DetermineGCD(unitClass, spellName, unitId), false)
 end
 
-local function RebuildArenaNameMap()
+local function RebuildArenaNameMap(now)
     wipe(nameToArenaUnit)
     for _, unitId in ipairs(arenaUnits) do
         if UnitExists(unitId) then
             local name = UnitName(unitId)
-            if name and name ~= "" then
-                nameToArenaUnit[name] = unitId
-            end
+            if name and name ~= "" then nameToArenaUnit[name] = unitId end
         end
     end
-
-    local testState = gcdState and gcdState.test
-    if testState and testState.name and testState.name ~= "" and testState.expiration and testState.expiration > GetTime() then
-        nameToArenaUnit[testState.name] = "test"
-    end
+    local test = gcdState.test
+    if test and test.expiration > now then nameToArenaUnit[test.name] = "test" end
 end
 
 local function TextMatchesArenaName(text)
-    if not text or text == "" then return nil end
-
-    if nameToArenaUnit[text] then
-        return nameToArenaUnit[text]
-    end
-
+    if not text or text == "" then return end
+    local exact = nameToArenaUnit[text]
+    if exact then return exact end
     for name, unitId in pairs(nameToArenaUnit) do
-        if text == name then
-            return unitId
-        end
         if string.find(text, name, 1, true) == 1 then
-            local nextChar = string.sub(text, string.len(name) + 1, string.len(name) + 1)
-            if nextChar == "" or nextChar == "-" or nextChar == " " then
-                return unitId
-            end
+            local suffix = string.sub(text, #name + 1, #name + 1)
+            if suffix == "-" or suffix == " " then return unitId end
         end
     end
-
-    return nil
 end
 
 local function IsUsableWorldChild(frame)
     if not frame or not frame:IsShown() then return false end
-
-    local w = frame:GetWidth() or 0
-    local h = frame:GetHeight() or 0
-
-    if w < 20 or h < 5 or w > 600 or h > 250 then
-        return false
-    end
-
-    return true
+    local w, h = frame:GetWidth() or 0, frame:GetHeight() or 0
+    return w >= 20 and h >= 5 and w <= 600 and h <= 250
 end
 
-local function IsUsableAnchorCandidate(frame)
-    if not frame or not frame:IsShown() then return false end
-    if not frame.GetObjectType or frame:GetObjectType() ~= "StatusBar" then return false end
-
-    local w = frame:GetWidth() or 0
-    local h = frame:GetHeight() or 0
-
-    if w < 35 or h < 3 or w > 450 or h > 35 then
-        return false
-    end
-
-    return true
-end
-
-local function FindNameplateAnchor(frame)
-    local bestAnchor = nil
-    local bestY = nil
-    local bestWidth = 0
-
-    local function ConsiderAnchor(candidate)
-        if not IsUsableAnchorCandidate(candidate) then return end
-
-        local _, y = candidate:GetCenter()
-        local w = candidate:GetWidth() or 0
-
-        if not bestAnchor
-            or (y and bestY and y > bestY)
-            or (y and not bestY)
-            or (not y and not bestY and w > bestWidth) then
-
-            bestAnchor = candidate
-            bestY = y
-            bestWidth = w
+-- Capture each 3.3.5 multi-return list once. Keep the existing depth limits,
+-- traversal order and uppermost-bar preference, including nil-center fallback.
+local function FindAnchor(depth, best, bestY, bestWidth, ...)
+    for i = 1, select("#", ...) do
+        local child = select(i, ...)
+        if child and child:IsShown() then
+            if child.GetObjectType and child:GetObjectType() == "StatusBar" then
+                local w, h = child:GetWidth() or 0, child:GetHeight() or 0
+                if w >= 35 and h >= 3 and w <= 450 and h <= 35 then
+                    local _, y = child:GetCenter()
+                    if not best or (y and (not bestY or y > bestY))
+                        or (not y and not bestY and w > bestWidth) then
+                        best, bestY, bestWidth = child, y, w
+                    end
+                end
+            end
+            if depth > 0 and child.GetChildren then
+                best, bestY, bestWidth = FindAnchor(depth - 1, best, bestY, bestWidth, child:GetChildren())
+            end
         end
     end
+    return best, bestY, bestWidth
+end
 
-    local function ScanFrame(candidate, depth)
-        if not candidate or depth < 0 then return end
+local function ScanRegions(...)
+    for i = 1, select("#", ...) do
+        local region = select(i, ...)
+        if region and region.GetText then
+            local unitId = TextMatchesArenaName(region:GetText())
+            if unitId then return unitId end
+        end
+    end
+end
 
-        ConsiderAnchor(candidate)
+local function ScanNames(depth, ...)
+    for i = 1, select("#", ...) do
+        local child = select(i, ...)
+        if child and child:IsShown() then
+            local unitId
+            if child.GetRegions then unitId = ScanRegions(child:GetRegions()) end
+            if not unitId and depth > 0 and child.GetChildren then
+                unitId = ScanNames(depth - 1, child:GetChildren())
+            end
+            if unitId then return unitId end
+        end
+    end
+end
 
-        if candidate.GetChildren then
-            for i = 1, select("#", candidate:GetChildren()) do
-                local child = select(i, candidate:GetChildren())
-                if child and child:IsShown() then
-                    ScanFrame(child, depth - 1)
+local function ScanWorldChildren(...)
+    for i = 1, select("#", ...) do
+        local frame = select(i, ...)
+        if IsUsableWorldChild(frame) then
+            local unitId
+            if frame.GetRegions then unitId = ScanRegions(frame:GetRegions()) end
+            if not unitId and frame.GetChildren then unitId = ScanNames(1, frame:GetChildren()) end
+            if unitId then matchedPlates[unitId] = frame end
+        end
+    end
+end
+
+local function ScanNameplates(now)
+    RebuildArenaNameMap(now)
+    if next(nameToArenaUnit) then ScanWorldChildren(WorldFrame:GetChildren()) end
+
+    local grace = NamePlateArenaGCDsDB.plateGrace or 0.35
+    for unitId in pairs(gcdState) do
+        local frame = matchedPlates[unitId]
+        if frame then
+            nameplateByArenaUnit[unitId] = frame
+            nameplateAnchorByArenaUnit[unitId] = FindAnchor(3, nil, nil, 0, frame) or frame
+            plateLastSeen[unitId] = now
+        else
+            local old = nameplateByArenaUnit[unitId]
+            if old then
+                if not old:IsShown() or now - plateLastSeen[unitId] > grace then
+                    ForgetPlate(unitId)
+                else
+                    -- A known different opponent on this frame overrides grace.
+                    for _, other in pairs(matchedPlates) do
+                        if other == old then
+                            ForgetPlate(unitId)
+                            break
+                        end
+                    end
                 end
             end
         end
     end
-
-    ScanFrame(frame, 3)
-    return bestAnchor or frame
-end
-
-local function ScanRegionsForArenaName(frame)
-    if not frame or not frame.GetRegions then return nil end
-
-    for i = 1, select("#", frame:GetRegions()) do
-        local region = select(i, frame:GetRegions())
-        if region and region.GetText then
-            local text = region:GetText()
-            local unitId = TextMatchesArenaName(text)
-            if unitId then
-                return unitId, text
-            end
-        end
-    end
-
-    return nil
-end
-
-local function ScanChildFramesForArenaName(frame, depth)
-    if not frame or not frame.GetChildren or depth <= 0 then return nil end
-
-    for i = 1, select("#", frame:GetChildren()) do
-        local child = select(i, frame:GetChildren())
-        if child and child:IsShown() then
-            local unitId, text = ScanRegionsForArenaName(child)
-            if unitId then return unitId, text end
-
-            unitId, text = ScanChildFramesForArenaName(child, depth - 1)
-            if unitId then return unitId, text end
-        end
-    end
-
-    return nil
-end
-
-local function ScanNameplates()
-    RebuildArenaNameMap()
-
-    local now = GetTime()
-
-    for i = 1, select("#", WorldFrame:GetChildren()) do
-        local frame = select(i, WorldFrame:GetChildren())
-        if IsUsableWorldChild(frame) then
-            local unitId, text = ScanRegionsForArenaName(frame)
-            if not unitId then
-                unitId, text = ScanChildFramesForArenaName(frame, 2)
-            end
-
-            if unitId then
-                nameplateByArenaUnit[unitId] = frame
-                nameplateAnchorByArenaUnit[unitId] = FindNameplateAnchor(frame)
-                plateLastSeen[unitId] = now
-            end
-        end
-    end
-
-    local grace = NamePlateArenaGCDsDB and NamePlateArenaGCDsDB.plateGrace or 0.35
-    for _, unitId in ipairs(trackedUnits) do
-        local plate = nameplateByArenaUnit[unitId]
-        if plate then
-            local lastSeen = plateLastSeen[unitId] or 0
-            if (now - lastSeen) > grace or not plate:IsShown() then
-                nameplateByArenaUnit[unitId] = nil
-                nameplateAnchorByArenaUnit[unitId] = nil
-                plateLastSeen[unitId] = nil
-            end
-        end
-    end
+    wipe(matchedPlates)
 end
 
 local function AnchorDisplayToPlate(unitId, plate)
@@ -697,126 +597,127 @@ local function AnchorDisplayToPlate(unitId, plate)
     f:SetPoint("CENTER", anchor, "CENTER", x, y)
 end
 
-local function UpdateDisplays()
-    local now = GetTime()
-
-    for _, unitId in ipairs(trackedUnits) do
+local function UpdateDisplays(now)
+    local cfg = NamePlateArenaGCDsDB
+    for unitId, state in pairs(gcdState) do
         local f = displayFrames[unitId]
-        local state = gcdState[unitId]
-
-        if f and state and state.expiration and state.expiration > now then
-            local plate = nameplateByArenaUnit[unitId]
-            if plate and plate:IsShown() then
-                AnchorDisplayToPlate(unitId, plate)
-                if not f:IsShown() then
-                    f:Show()
-                end
-
-                local left = state.expiration - now
-                if left < 0 then left = 0 end
-
-                local duration = state.duration or 1
-                if duration <= 0 then duration = 1 end
-                local ratio = left / duration
-                if ratio < 0 then ratio = 0 end
-                if ratio > 1 then ratio = 1 end
-
-                if f.customSweep then
-                    if NamePlateArenaGCDsDB.hideSweepAnimation then
-                        f.customSweep:Hide()
-                    else
-                        local progress = NamePlateArenaGCDsDB.enableCooldownReverse and (1 - ratio) or ratio
-                        if progress < 0 then progress = 0 end
-                        if progress > 1 then progress = 1 end
-
-                        local frameIndex = floor(progress * 63)
-                        if frameIndex < 0 then frameIndex = 0 end
-                        if frameIndex > 63 then frameIndex = 63 end
-
-                        if f.lastSweepFrame ~= frameIndex then
-                            f.lastSweepFrame = frameIndex
-                            local row = floor(frameIndex / 8)
-                            local col = frameIndex - row * 8
-                            local l = col / 8
-                            local r = (col + 1) / 8
-                            local t = row / 8
-                            local b = (row + 1) / 8
-                            f.customSweep:SetTexCoord(r, l, t, b)
-                        end
-
-                        f.customSweep:SetAlpha(NamePlateArenaGCDsDB.cooldownSwipeAlpha or 1)
-                        f.customSweep:Show()
-                    end
-                end
-
-                if NamePlateArenaGCDsDB.showCountdownText then
-                    f.text:SetText(string.format("%.1f", left))
-                else
-                    f.text:SetText("")
-                end
+        local plate = nameplateByArenaUnit[unitId]
+        if state.expiration <= now then
+            ClearGCD(unitId)
+        elseif not plate or not plate:IsShown() then
+            HideDisplay(f)
+        else
+            AnchorDisplayToPlate(unitId, plate)
+            local left = state.expiration - now
+            local sweep = f.customSweep
+            if cfg.hideSweepAnimation then
+                if sweep:IsShown() then sweep:Hide() end
             else
-                if f:IsShown() then
-                    f:Hide()
+                local ratio = math.min(left / state.duration, 1)
+                local progress = cfg.enableCooldownReverse and (1 - ratio) or ratio
+                local frameIndex = floor(progress * 63)
+                if f.lastSweepFrame ~= frameIndex then
+                    f.lastSweepFrame = frameIndex
+                    local row = floor(frameIndex / 8)
+                    local col = frameIndex - row * 8
+                    sweep:SetTexCoord((col + 1) / 8, col / 8, row / 8, (row + 1) / 8)
                 end
-                f.anchorPlate = nil
-                f.anchorAnchor = nil
+                local alpha = cfg.cooldownSwipeAlpha or 1
+                if math.abs(sweep:GetAlpha() - alpha) > 0.00001 then sweep:SetAlpha(alpha) end
+                if not sweep:IsShown() then sweep:Show() end
             end
-        elseif f then
-            if f:IsShown() then
-                f:Hide()
-            end
-            f.anchorPlate = nil
-            f.anchorAnchor = nil
-            if state and state.expiration and state.expiration <= now then
-                gcdState[unitId] = nil
-            end
+
+            local text = cfg.showCountdownText and string.format("%.1f", left) or ""
+            if (f.text:GetText() or "") ~= text then f.text:SetText(text) end
+            if not f:IsShown() then f:Show() end
         end
     end
 end
 
-local scanElapsed = 0
-local updateElapsed = 0
 scannerFrame:SetScript("OnUpdate", function(self, elapsed)
-    if not NamePlateArenaGCDsDB or not NamePlateArenaGCDsDB.enabled then
-        return
+    if next(pendingClears) then
+        ProcessPendingClears()
+        if not next(gcdState) then return end
     end
 
-    ProcessPendingClears()
-
+    local cfg = NamePlateArenaGCDsDB
     scanElapsed = scanElapsed + elapsed
     updateElapsed = updateElapsed + elapsed
+    local scan = needsScan or scanElapsed >= (cfg.scanInterval or 0.05)
+    local update = needsScan or updateElapsed >= (cfg.updateInterval or 0.03)
+    if not scan and not update then return end
 
-    if scanElapsed >= (NamePlateArenaGCDsDB.scanInterval or 0.05) then
+    local now = GetTime()
+    if scan then
+        needsScan = false
         scanElapsed = 0
-        ScanNameplates()
+        ScanNameplates(now)
     end
-
-    if updateElapsed >= (NamePlateArenaGCDsDB.updateInterval or 0.03) then
+    if update then
         updateElapsed = 0
-        UpdateDisplays()
+        UpdateDisplays(now)
     end
 end)
 
+local unitEvents = {
+    "UNIT_SPELLCAST_SUCCEEDED", "UNIT_SPELLCAST_START", "UNIT_SPELLCAST_CHANNEL_START",
+    "UNIT_SPELLCAST_STOP", "UNIT_SPELLCAST_CHANNEL_STOP", "UNIT_SPELLCAST_FAILED",
+    "UNIT_SPELLCAST_FAILED_QUIET", "UNIT_SPELLCAST_INTERRUPTED", "UNIT_AURA",
+}
+local trackingUnits = false
+
+local function SetUnitEvents(enabled)
+    if trackingUnits == enabled then return end
+    trackingUnits = enabled
+    for _, event in ipairs(unitEvents) do
+        if enabled then eventFrame:RegisterEvent(event) else eventFrame:UnregisterEvent(event) end
+    end
+end
+
+local function RefreshTracking()
+    if not NamePlateArenaGCDsDB.enabled then
+        SetUnitEvents(false)
+        ResetTracking()
+        return
+    end
+    local _, instanceType = IsInInstance()
+    if not instanceType or instanceType == "arena" then
+        SetUnitEvents(true)
+        return
+    end
+    -- Some realms expose arena units before the instance type settles.
+    for _, unit in ipairs(arenaUnits) do
+        if UnitExists(unit) then
+            SetUnitEvents(true)
+            return
+        end
+    end
+    SetUnitEvents(false)
+end
+
 local function RunTestGCDs()
+    if not NamePlateArenaGCDsDB.enabled then
+        Print("enable the addon to run the test")
+        return
+    end
     local firedTarget = false
     local firedArena = 0
 
     if UnitExists("target") then
         local targetName = UnitName("target")
         if targetName and targetName ~= "" then
-            StartNamedGCD("test", targetName, "Test", "Interface\\Icons\\Spell_Nature_StarFall", 15.0)
+            ForgetPlate("test")
+            StartGCD("test", "Test", "Interface\\Icons\\Spell_Nature_StarFall", 15.0, false, targetName)
             firedTarget = true
         end
     end
 
-    for i, unitId in ipairs(arenaUnits) do
+    for _, unitId in ipairs(arenaUnits) do
         if UnitExists(unitId) then
             StartGCD(unitId, "Test", "Interface\\Icons\\Spell_Nature_StarFall", 1.5)
             firedArena = firedArena + 1
         end
     end
-
-    ScanNameplates()
 
     if not firedTarget and firedArena == 0 then
         Print("target something with a visible nameplate, or join arena")
@@ -829,6 +730,7 @@ local function RoundNumber(v)
 end
 
 local function ApplyAndRefreshOptions()
+    RefreshTracking()
     ApplyDisplayConfig()
     if optionsFrame and optionsFrame.Refresh then
         optionsFrame:Refresh()
@@ -892,14 +794,18 @@ local function CreateSlider(parent, label, minValue, maxValue, step, x, y, key, 
     slider:SetMinMaxValues(minValue, maxValue)
     slider:SetValueStep(step)
 
+    local settingSlider = false
     local function SetConfigValue(value, fromEditBox)
         if not NamePlateArenaGCDsDB then return end
 
         local newValue = QuantizeSliderValue(value, minValue, maxValue, step)
+        local changed = NamePlateArenaGCDsDB[key] ~= newValue
         NamePlateArenaGCDsDB[key] = newValue
 
         if slider:GetValue() ~= newValue then
+            settingSlider = true
             slider:SetValue(newValue)
+            settingSlider = false
         end
 
         if not editBox:HasFocus() or fromEditBox then
@@ -907,11 +813,11 @@ local function CreateSlider(parent, label, minValue, maxValue, step, x, y, key, 
             editBox:HighlightText(0, 0)
         end
 
-        ApplyDisplayConfig()
+        if changed then ApplyDisplayConfig(key) end
     end
 
     slider:SetScript("OnValueChanged", function(self, value)
-        SetConfigValue(value, false)
+        if not settingSlider then SetConfigValue(value, false) end
     end)
 
     editBox:SetScript("OnEnterPressed", function(self)
@@ -936,7 +842,9 @@ local function CreateSlider(parent, label, minValue, maxValue, step, x, y, key, 
     row.Refresh = function(self)
         local v = NamePlateArenaGCDsDB and NamePlateArenaGCDsDB[key] or minValue
         v = QuantizeSliderValue(v, minValue, maxValue, step)
+        settingSlider = true
         self.slider:SetValue(v)
+        settingSlider = false
         self.editBox:SetText(FormatEditValue(v, step))
         self.editBox:HighlightText(0, 0)
     end
@@ -958,9 +866,10 @@ local function CreateCheck(parent, label, x, y, key)
     cb:SetScript("OnClick", function(self)
         if not NamePlateArenaGCDsDB then return end
         NamePlateArenaGCDsDB[key] = self:GetChecked() and true or false
-        ApplyDisplayConfig()
-        if key == "enabled" and not NamePlateArenaGCDsDB.enabled then
-            for _, f in pairs(displayFrames) do f:Hide() end
+        if key == "enabled" then
+            RefreshTracking()
+        else
+            ApplyDisplayConfig(key)
         end
     end)
 
@@ -1154,7 +1063,7 @@ local function InitAddon()
     for i, unitId in ipairs(trackedUnits) do
         CreateDisplayFrame(unitId, i)
     end
-    ApplyDisplayConfig()
+    RefreshTracking()
 
     SLASH_NAMEPLATEARENAGCDS1 = "/npgcd"
     SlashCmdList["NAMEPLATEARENAGCDS"] = SlashHandler
@@ -1163,59 +1072,54 @@ local function InitAddon()
 end
 
 eventFrame:RegisterEvent("ADDON_LOADED")
-eventFrame:RegisterEvent("PLAYER_ENTERING_WORLD")
-eventFrame:RegisterEvent("UNIT_SPELLCAST_SUCCEEDED")
-eventFrame:RegisterEvent("UNIT_SPELLCAST_START")
-eventFrame:RegisterEvent("UNIT_SPELLCAST_CHANNEL_START")
-eventFrame:RegisterEvent("UNIT_SPELLCAST_STOP")
-eventFrame:RegisterEvent("UNIT_SPELLCAST_CHANNEL_STOP")
-eventFrame:RegisterEvent("UNIT_SPELLCAST_FAILED")
-eventFrame:RegisterEvent("UNIT_SPELLCAST_FAILED_QUIET")
-eventFrame:RegisterEvent("UNIT_SPELLCAST_INTERRUPTED")
-eventFrame:RegisterEvent("COMBAT_LOG_EVENT_UNFILTERED")
-eventFrame:RegisterEvent("UNIT_AURA")
 eventFrame:SetScript("OnEvent", function(self, event, ...)
     if event == "ADDON_LOADED" then
-        local loadedAddon = ...
-        if loadedAddon == addonName then
+        if ... == addonName then
+            self:UnregisterEvent("ADDON_LOADED")
             InitAddon()
+            self:RegisterEvent("PLAYER_ENTERING_WORLD")
+            self:RegisterEvent("ARENA_OPPONENT_UPDATE")
+            self:RegisterEvent("ZONE_CHANGED_NEW_AREA")
         end
         return
-    end
-
-    if event == "PLAYER_ENTERING_WORLD" then
-        ClearUnitClasses()
-        wipe(gcdState)
-        wipe(pendingClears)
-        wipe(observedCasts)
-        wipe(nameplateByArenaUnit)
-        wipe(nameplateAnchorByArenaUnit)
-        wipe(plateLastSeen)
+    elseif event == "PLAYER_ENTERING_WORLD" then
+        ResetTracking()
+        RefreshTracking()
         return
-    end
-
-    if event == "COMBAT_LOG_EVENT_UNFILTERED" then
-        local timestamp, subevent, hideCaster, sourceGUID, sourceName, sourceFlags, sourceRaidFlags, destGUID = ...
-        if subevent == "SPELL_INTERRUPT" then
+    elseif event == "ZONE_CHANGED_NEW_AREA" then
+        RefreshTracking()
+        return
+    elseif event == "ARENA_OPPONENT_UPDATE" then
+        local unitId = ...
+        if NamePlateArenaGCDsDB.enabled and arenaUnit[unitId] then
+            if UnitExists(unitId) then
+                SetUnitEvents(true)
+                RefreshUnit(unitId, true)
+            end
+        end
+        return
+    elseif event == "COMBAT_LOG_EVENT_UNFILTERED" then
+        if select(2, ...) == "SPELL_INTERRUPT" then
+            -- Original 3.3.5a uses field 6. Some extensions insert two fields.
+            local destGUID = select(6, ...)
+            if type(destGUID) ~= "string" then destGUID = select(8, ...) end
             OnSpellInterrupted(destGUID)
         end
         return
     end
 
-    local unitId = ...
-    if unitId and string.match(unitId, "^arena%d$") then
-        if event == "UNIT_SPELLCAST_SUCCEEDED" then
-            OnSpellCastSucceeded(unitId, select(2, ...), select(3, ...), select(4, ...), select(5, ...))
-        elseif event == "UNIT_SPELLCAST_START" then
-            OnSpellCastStart(unitId, select(2, ...), select(3, ...), select(4, ...), select(5, ...), "START")
-        elseif event == "UNIT_SPELLCAST_CHANNEL_START" then
-            OnSpellCastStart(unitId, select(2, ...), select(3, ...), select(4, ...), select(5, ...), "CHANNEL_START")
-        elseif event == "UNIT_SPELLCAST_FAILED" or event == "UNIT_SPELLCAST_FAILED_QUIET" then
-            OnSpellCastFailed(unitId, select(2, ...))
-        elseif event == "UNIT_SPELLCAST_STOP" or event == "UNIT_SPELLCAST_CHANNEL_STOP" or event == "UNIT_SPELLCAST_INTERRUPTED" then
-            OnSpellCastStop(unitId, select(2, ...))
-        elseif event == "UNIT_AURA" then
-            OnUnitAura(unitId)
-        end
+    local unitId, spellName, _, _, spellId = ...
+    if not arenaUnit[unitId] then return end
+    if event == "UNIT_SPELLCAST_SUCCEEDED" then
+        OnSpellCastSucceeded(unitId, spellName)
+    elseif event == "UNIT_SPELLCAST_START" then
+        OnSpellCastStart(unitId, spellName, spellId, "START")
+    elseif event == "UNIT_SPELLCAST_CHANNEL_START" then
+        OnSpellCastStart(unitId, spellName, spellId, "CHANNEL_START")
+    elseif event == "UNIT_AURA" then
+        RefreshUnit(unitId, true)
+    else
+        local failed = event == "UNIT_SPELLCAST_FAILED" or event == "UNIT_SPELLCAST_FAILED_QUIET"
+        OnSpellCastEnd(unitId, spellName, failed)
     end
 end)
